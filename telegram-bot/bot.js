@@ -208,6 +208,7 @@ const reportsKeyboard = Markup.keyboard([
     ['🚂 Итоги вагонов', '👤 Карточка клиента'],
     ['📊 Отчёт по товарам', '🔔 Уведомления о долгах'],
     ['💹 Средняя цена Коалиция'],
+    ['📋 Отчёт по группам'],
     ['🔙 Назад']
 ]).resize();
 
@@ -2110,3 +2111,99 @@ console.log('🔄 Подключение к Telegram API...');
 
 process.once('SIGINT', () => bot.stop('SIGINT'));
 process.once('SIGTERM', () => bot.stop('SIGTERM'));
+
+// ─── ОТЧЁТ ПО ГРУППАМ (склад × коалиция) ─────────────────────────────────
+bot.hears(/📋 Отчёт по группам/i, async (ctx) => {
+    const userId = ctx.from.id;
+    const year = getUserYear(userId);
+    await ctx.reply('⏳ Формирую отчёт по группам...');
+    try {
+        const data = await getDataAll(userId);
+        const expense = (data.expense || []).filter(e => !e.deleted);
+
+        if (!expense.length) return ctx.reply('❌ Нет данных о расходах');
+
+        // Собираем уникальные коалиции (группы) и склады
+        const groupSet = new Set();
+        const whSet    = new Set();
+        expense.forEach(e => {
+            if (e.coalition) groupSet.add(e.coalition);
+            if (e.warehouse) whSet.add(e.warehouse);
+        });
+
+        const groups     = [...groupSet].sort();
+        const warehouses = [...whSet].sort();
+
+        if (!groups.length)     return ctx.reply('❌ Нет данных о коалициях (группах)');
+        if (!warehouses.length) return ctx.reply('❌ Нет данных о складах');
+
+        // Строим матрицу: matrix[warehouse][group] = сумма tons
+        const matrix = {};
+        for (const wh of warehouses) {
+            matrix[wh] = {};
+            for (const g of groups) matrix[wh][g] = 0;
+        }
+        expense.forEach(e => {
+            const wh = e.warehouse;
+            const g  = e.coalition;
+            if (!wh || !g) return;
+            if (!matrix[wh]) matrix[wh] = {};
+            if (!matrix[wh][g]) matrix[wh][g] = 0;
+            matrix[wh][g] += parseFloat(e.tons) || 0;
+        });
+
+        // Итоги по группам
+        const totals = {};
+        for (const g of groups) {
+            totals[g] = warehouses.reduce((s, wh) => s + (matrix[wh][g] || 0), 0);
+        }
+        const grandTotal = Object.values(totals).reduce((a, b) => a + b, 0);
+
+        // Форматирование числа
+        const fmt = (n) => {
+            if (!n || n === 0) return '';
+            const r = parseFloat(n.toFixed(2));
+            return Number.isInteger(r) ? String(r) : String(r);
+        };
+
+        // Строим текстовую таблицу
+        const LABEL = 10;
+        const COL   = 11;
+        const pad   = (s, w) => String(s).padEnd(w).substring(0, w);
+        const padR  = (s, w) => String(s).padStart(w);
+
+        let header = pad('', LABEL);
+        for (const g of groups) header += padR(g.substring(0, COL - 1), COL);
+        header += padR('Итог', COL);
+
+        const divider = '─'.repeat(header.length);
+
+        let rows = '';
+        for (const wh of warehouses) {
+            let line = pad(wh, LABEL);
+            let rowTotal = 0;
+            for (const g of groups) {
+                const val = matrix[wh][g] || 0;
+                rowTotal += val;
+                line += padR(fmt(val), COL);
+            }
+            line += padR(fmt(rowTotal), COL);
+            rows += line + '\n';
+        }
+
+        let totalLine = pad('Итог:', LABEL);
+        for (const g of groups) totalLine += padR(fmt(totals[g] || 0), COL);
+        totalLine += padR(fmt(grandTotal), COL);
+
+        const tableText = header + '\n' + divider + '\n' + rows + divider + '\n' + totalLine;
+        const full = `📋 *ОТЧЁТ ПО ГРУППАМ*\n📅 Год: *${year}*\n\n\`\`\`\n${tableText}\n\`\`\``;
+
+        if (full.length <= 4000) {
+            await ctx.replyWithMarkdown(full);
+        } else {
+            await ctx.reply(`📋 ОТЧЁТ ПО ГРУППАМ\n📅 Год: ${year}\n\n${tableText}`);
+        }
+
+    } catch (e) { handleApiError(ctx, userId, e); }
+});
+// ──────────────────────────────────────────────────────────────────────────
